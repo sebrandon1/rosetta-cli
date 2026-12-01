@@ -1,0 +1,298 @@
+package cmd
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"encoding/pem"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/sebrandon1/rosetta"
+	"github.com/sebrandon1/rosetta/render"
+	"github.com/sebrandon1/rosetta/scope"
+	"github.com/sebrandon1/rosetta/spoof"
+)
+
+// run executes the CLI with args and returns stdout and the error.
+func run(t *testing.T, args ...string) (string, error) {
+	t.Helper()
+	root := NewRootCommand("test")
+	var out, errOut bytes.Buffer
+	root.SetOut(&out)
+	root.SetErr(&errOut)
+	root.SetArgs(args)
+	err := root.ExecuteContext(context.Background())
+	return out.String(), err
+}
+
+func mustRun(t *testing.T, args ...string) string {
+	t.Helper()
+	out, err := run(t, args...)
+	if err != nil {
+		t.Fatalf("rosetta %s: %v", strings.Join(args, " "), err)
+	}
+	return out
+}
+
+func TestDemoTier0(t *testing.T) {
+	out := mustRun(t, "demo")
+	for _, want := range []string{"clusterCpuCapacityCores", "NodeCluster/spoke-1", "KubernetesNode/spoke-1/worker-0", "RECORDS"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("demo output missing %q", want)
+		}
+	}
+	if strings.Contains(out, "UNSUPPORTED") || strings.Contains(out, "DATA_UNAVAILABLE") {
+		t.Errorf("Tier-0 demo had refusals:\n%s", out)
+	}
+}
+
+func TestDemoJSON(t *testing.T) {
+	var res rosetta.Result
+	if err := json.Unmarshal([]byte(mustRun(t, "demo", "-o", "json")), &res); err != nil {
+		t.Fatal(err)
+	}
+	// 3 spoofed nodes: 11 node measures x 3, 3 per-dimension measures x 3 x 2, 6 cluster measures.
+	if got, want := len(res.Records), 11*3+3*3*2+6; got != want {
+		t.Errorf("records = %d, want %d", got, want)
+	}
+	if len(res.Rejections) != 0 {
+		t.Errorf("rejections = %+v", res.Rejections)
+	}
+}
+
+func TestDemoAllSummary(t *testing.T) {
+	out := mustRun(t, "demo", "--all")
+	for _, want := range []string{"RECORDS                    250", "DISABLED                   8", "UNRESOLVED_SOURCE_BINDING  41", "UNSUPPORTED                9"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("summary missing %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "SUSPECT") {
+		t.Error("--all without --records should not list records")
+	}
+}
+
+func TestRender(t *testing.T) {
+	cases := []struct {
+		args []string
+		want string
+	}{
+		{[]string{"render", "clusterCpuCapacityCores", "--cluster", "spoke-1"}, `sum by (cluster) (cluster:capacity_cpu_cores:sum{cluster="spoke-1"})` + "\n"},
+		{[]string{"render", "cpuUtilization", "--class", "KubernetesNode", "--cluster", "c", "--node", "n1"}, `100 * instance:node_cpu_utilisation:rate1m{cluster="c",instance="n1"}` + "\n"},
+		{[]string{"render", "tcpOutSegmentRate", "--cluster", "c", "--forward-interval", "1m"}, `rate(node_netstat_Tcp_OutSegs{cluster="c"}[5m])` + "\n"},
+	}
+	for _, tc := range cases {
+		t.Run(strings.Join(tc.args, " "), func(t *testing.T) {
+			if got := mustRun(t, tc.args...); got != tc.want {
+				t.Errorf("got  %q\nwant %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestErrors(t *testing.T) {
+	cases := map[string][]string{
+		"ambiguous name":        {"render", "cpuUtilization", "--cluster", "c"},
+		"unknown name":          {"render", "nope", "--cluster", "c"},
+		"wrong class":           {"render", "cpuUtilization", "--class", "NodeCluster", "--cluster", "c"},
+		"missing cluster":       {"render", "numCpu"},
+		"disabled measure":      {"render", "legacyCapacityPods", "--cluster", "c"},
+		"bad output format":     {"demo", "-o", "yaml"},
+		"eval without url":      {"eval", "--tier0", "--cluster", "c"},
+		"eval without measures": {"eval", "--cluster", "c", "--thanos-url", "http://127.0.0.1:1"},
+		"eval ca and insecure":  {"eval", "--tier0", "--cluster", "c", "--thanos-url", "http://x", "--ca-file", "f", "--insecure-skip-verify"},
+		"eval missing ca file":  {"eval", "--tier0", "--cluster", "c", "--thanos-url", "http://x", "--ca-file", "/does/not/exist"},
+		"eval tier0 and all":    {"eval", "--tier0", "--all", "--cluster", "c", "--thanos-url", "http://x"},
+		"demo with no nodes":    {"demo", "--node", ""},
+		"eval unknown measure":  {"eval", "nope", "--cluster", "c", "--thanos-url", "http://x"},
+	}
+	for name, args := range cases {
+		t.Run(name, func(t *testing.T) {
+			if _, err := run(t, args...); err == nil {
+				t.Fatal("expected error")
+			}
+		})
+	}
+}
+
+func TestCatalog(t *testing.T) {
+	var entries []catalogEntry
+	out := mustRun(t, "catalog", "--class", "nodecluster", "--search", "CAPACITY", "-o", "json")
+	if err := json.Unmarshal([]byte(out), &entries); err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) == 0 {
+		t.Fatal("no entries")
+	}
+	for _, e := range entries {
+		if e.Class != "NodeCluster" || !strings.Contains(strings.ToLower(e.Name), "capacity") {
+			t.Errorf("filter leaked %+v", e)
+		}
+	}
+
+	statuses := map[string]int{}
+	var all []catalogEntry
+	if err := json.Unmarshal([]byte(mustRun(t, "catalog", "-o", "json")), &all); err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range all {
+		statuses[e.Status]++
+		if e.Status == "ok" && e.PromQL == "" {
+			t.Errorf("%s: ok without PromQL", e.Name)
+		}
+	}
+	want := map[string]int{"ok": 250, "disabled": 8, "needs source binding": 41, "unsupported": 9}
+	for k, v := range want {
+		if statuses[k] != v {
+			t.Errorf("%s = %d, want %d", k, statuses[k], v)
+		}
+	}
+	if table := mustRun(t, "catalog", "--search", "clusterCpuCapacity"); !strings.Contains(table, "clusterCpuCapacityCores") {
+		t.Errorf("table output: %s", table)
+	}
+}
+
+func TestOverrides(t *testing.T) {
+	var ov []map[string]any
+	if err := json.Unmarshal([]byte(mustRun(t, "overrides", "-o", "json")), &ov); err != nil {
+		t.Fatal(err)
+	}
+	if len(ov) != 10 {
+		t.Errorf("overrides = %d, want 10", len(ov))
+	}
+	if out := mustRun(t, "overrides"); !strings.Contains(out, "sum by (cluster)") {
+		t.Errorf("table output: %s", out)
+	}
+}
+
+// fakeThanos serves spoofed answers for every query over TLS and records the
+// Authorization header it saw.
+func fakeThanos(t *testing.T) (*httptest.Server, *string) {
+	t.Helper()
+	cat, err := rosetta.NewDefaultCatalog()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fx, err := spoof.Fixture(cat, scope.Cluster{Name: "spoke-1"}, []string{"n1"}, render.Options{SourceBindings: render.LegacyCollectorBindings()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var auth string
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth = r.Header.Get("Authorization")
+		body, ok := fx[r.URL.Query().Get("query")]
+		if !ok {
+			http.Error(w, `{"status":"error","errorType":"bad_data","error":"unknown query"}`, http.StatusBadRequest)
+			return
+		}
+		_, _ = w.Write(body)
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &auth
+}
+
+func writeCA(t *testing.T, srv *httptest.Server) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "ca.pem")
+	data := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw})
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestEvalLive(t *testing.T) {
+	srv, auth := fakeThanos(t)
+	t.Setenv(envToken, "s3cret")
+	var res rosetta.Result
+	out := mustRun(t, "eval", "--tier0", "--cluster", "spoke-1", "--thanos-url", srv.URL, "--ca-file", writeCA(t, srv), "-o", "json")
+	if err := json.Unmarshal([]byte(out), &res); err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Records) == 0 || len(res.Rejections) != 0 {
+		t.Fatalf("records=%d rejections=%+v", len(res.Records), res.Rejections)
+	}
+	if *auth != "Bearer s3cret" {
+		t.Errorf("Authorization = %q", *auth)
+	}
+}
+
+func TestEvalAll(t *testing.T) {
+	srv, _ := fakeThanos(t)
+	out := mustRun(t, "eval", "--all", "--records=false", "--cluster", "spoke-1", "--thanos-url", srv.URL, "--insecure-skip-verify")
+	if !strings.Contains(out, "RECORDS                    250") || strings.Contains(out, "SUSPECT") {
+		t.Errorf("output:\n%s", out)
+	}
+}
+
+func TestDemoAllWithRecords(t *testing.T) {
+	if out := mustRun(t, "demo", "--all", "--records"); !strings.Contains(out, "SUSPECT") || !strings.Contains(out, "uwl.") {
+		t.Errorf("expected record table and summary")
+	}
+}
+
+func TestEvalNamedMeasureFromEnvURL(t *testing.T) {
+	srv, _ := fakeThanos(t)
+	t.Setenv(envThanosURL, srv.URL)
+	out := mustRun(t, "eval", "numCpu", "--class", "KubernetesNode", "--cluster", "spoke-1", "--insecure-skip-verify")
+	if !strings.Contains(out, "KubernetesNode/spoke-1/n1") {
+		t.Errorf("output: %s", out)
+	}
+}
+
+func TestEvalUntrustedCertFailsQuery(t *testing.T) {
+	srv, _ := fakeThanos(t)
+	out := mustRun(t, "eval", "numCpu", "--class", "KubernetesNode", "--cluster", "spoke-1", "--thanos-url", srv.URL, "--timeout", "2s")
+	if !strings.Contains(out, "QUERY_FAILED") {
+		t.Errorf("expected QUERY_FAILED with an untrusted cert:\n%s", out)
+	}
+}
+
+func TestEvalCAWithoutCertificates(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "empty.pem")
+	_ = os.WriteFile(path, []byte("not a cert"), 0o600)
+	if _, err := run(t, "eval", "--tier0", "--cluster", "c", "--thanos-url", "http://x", "--ca-file", path); err == nil {
+		t.Fatal("expected error")
+	}
+}
+
+func TestSummaryShowsDiagnosticsCount(t *testing.T) {
+	var buf bytes.Buffer
+	res := rosetta.Result{Diagnostics: []rosetta.Diagnostic{{Code: rosetta.CodeQueryWarning}}}
+	if err := printSummary(&buf, res); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(buf.String(), "1 diagnostics") {
+		t.Errorf("output: %s", buf.String())
+	}
+}
+
+func TestHelpers(t *testing.T) {
+	if got := examples([]string{"a", "b", "c", "d", "e"}); got != "a, b, c, +2 more" {
+		t.Errorf("examples = %q", got)
+	}
+	if got := labels(map[string]string{"b": "2", "a": "1"}); got != "a=1,b=2" {
+		t.Errorf("labels = %q", got)
+	}
+	if yesNo(true) != "yes" || yesNo(false) != "" {
+		t.Error("yesNo")
+	}
+	r, ok, err := labelResolver{}.Resolve(context.Background(), "NodeCluster", map[string]string{"cluster": "c"})
+	if err != nil || !ok || r.ID != "NodeCluster/c" {
+		t.Errorf("resolver = %+v %v %v", r, ok, err)
+	}
+}
+
+func TestCompletionAndVersion(t *testing.T) {
+	if out := mustRun(t, "completion", "bash"); !strings.Contains(out, "rosetta") {
+		t.Error("completion output missing command name")
+	}
+	if out := mustRun(t, "--version"); out != "rosetta version test\n" {
+		t.Errorf("version = %q", out)
+	}
+}
