@@ -4,9 +4,6 @@ VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 COVERAGE_FILE := coverage.out
 COVERAGE_THRESHOLD ?= 80
 
-# rosetta is a private module.
-export GOPRIVATE ?= github.com/sebrandon1/rosetta
-
 .PHONY: help build install fmt vet lint test tidy-check coverage check-coverage demo
 
 help: ## Show the targets
