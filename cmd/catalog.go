@@ -12,14 +12,24 @@ import (
 	"github.com/spf13/cobra"
 )
 
+// entryStatus says whether a catalog measure can run, or why not.
+type entryStatus string
+
+const (
+	statusOK           entryStatus = "ok"
+	statusDisabled     entryStatus = "disabled"
+	statusNeedsBinding entryStatus = "needs source binding"
+	statusUnsupported  entryStatus = "unsupported"
+)
+
 // catalogEntry is one row of `rosetta catalog`.
 type catalogEntry struct {
-	Class  string `json:"class"`
-	Name   string `json:"name"`
-	Unit   string `json:"unit,omitempty"`
-	Status string `json:"status"`
-	Detail string `json:"detail,omitempty"`
-	PromQL string `json:"promql,omitempty"`
+	Class  string      `json:"class"`
+	Name   string      `json:"name"`
+	Unit   string      `json:"unit,omitempty"`
+	Status entryStatus `json:"status"`
+	Detail string      `json:"detail,omitempty"`
+	PromQL string      `json:"promql,omitempty"`
 }
 
 func newCatalogCommand(opts *options) *cobra.Command {
@@ -42,7 +52,7 @@ metrics collector. STATUS is "ok" or the reason it can't run.`,
 			}
 			rows := make([][]string, len(entries))
 			for i, e := range entries {
-				rows[i] = []string{e.Class, e.Name, e.Unit, e.Status}
+				rows[i] = []string{e.Class, e.Name, e.Unit, string(e.Status)}
 			}
 			return cliout.PrintTable(cmd.OutOrStdout(), []string{"CLASS", "NAME", "UNIT", "STATUS"}, rows)
 		},
@@ -63,17 +73,17 @@ func catalogEntries(cat *catalog.Catalog, class, search string) []catalogEntry {
 		if search != "" && !strings.Contains(strings.ToLower(m.Name), strings.ToLower(search)) {
 			continue
 		}
-		e := catalogEntry{Class: m.Class, Name: m.Name, Unit: cat.Unit(m), Status: "ok"}
+		e := catalogEntry{Class: m.Class, Name: m.Name, Unit: cat.Unit(m), Status: statusOK}
 		q, err := render.Render(m, example, opts)
 		switch {
 		case err == nil:
 			e.PromQL = q
 		case errors.Is(err, render.ErrDisabled):
-			e.Status, e.Detail = "disabled", err.Error()
+			e.Status, e.Detail = statusDisabled, err.Error()
 		case errors.Is(err, render.ErrUnresolvedSourceBinding):
-			e.Status, e.Detail = "needs source binding", err.Error()
+			e.Status, e.Detail = statusNeedsBinding, err.Error()
 		default:
-			e.Status, e.Detail = "unsupported", err.Error()
+			e.Status, e.Detail = statusUnsupported, err.Error()
 		}
 		out = append(out, e)
 	}

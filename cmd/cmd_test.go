@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/sebrandon1/rosetta"
+	"github.com/sebrandon1/rosetta/project"
 	"github.com/sebrandon1/rosetta/render"
 	"github.com/sebrandon1/rosetta/scope"
 	"github.com/sebrandon1/rosetta/spoof"
@@ -21,12 +23,18 @@ import (
 // run executes the CLI with args and returns stdout and the error.
 func run(t *testing.T, args ...string) (string, error) {
 	t.Helper()
+	return runCtx(context.Background(), t, args...)
+}
+
+// runCtx is run with a caller-supplied context.
+func runCtx(ctx context.Context, t *testing.T, args ...string) (string, error) {
+	t.Helper()
 	root := NewRootCommand("test")
 	var out, errOut bytes.Buffer
 	root.SetOut(&out)
 	root.SetErr(&errOut)
 	root.SetArgs(args)
-	err := root.ExecuteContext(context.Background())
+	err := root.ExecuteContext(ctx)
 	return out.String(), err
 }
 
@@ -97,19 +105,20 @@ func TestRender(t *testing.T) {
 
 func TestErrors(t *testing.T) {
 	cases := map[string][]string{
-		"ambiguous name":        {"render", "cpuUtilization", "--cluster", "c"},
-		"unknown name":          {"render", "nope", "--cluster", "c"},
-		"wrong class":           {"render", "cpuUtilization", "--class", "NodeCluster", "--cluster", "c"},
-		"missing cluster":       {"render", "numCpu"},
-		"disabled measure":      {"render", "legacyCapacityPods", "--cluster", "c"},
-		"bad output format":     {"demo", "-o", "yaml"},
-		"eval without url":      {"eval", "--tier0", "--cluster", "c"},
-		"eval without measures": {"eval", "--cluster", "c", "--thanos-url", "http://127.0.0.1:1"},
-		"eval ca and insecure":  {"eval", "--tier0", "--cluster", "c", "--thanos-url", "http://x", "--ca-file", "f", "--insecure-skip-verify"},
-		"eval missing ca file":  {"eval", "--tier0", "--cluster", "c", "--thanos-url", "http://x", "--ca-file", "/does/not/exist"},
-		"eval tier0 and all":    {"eval", "--tier0", "--all", "--cluster", "c", "--thanos-url", "http://x"},
-		"demo with no nodes":    {"demo", "--node", ""},
-		"eval unknown measure":  {"eval", "nope", "--cluster", "c", "--thanos-url", "http://x"},
+		"ambiguous name":                      {"render", "cpuUtilization", "--cluster", "c"},
+		"unknown name":                        {"render", "nope", "--cluster", "c"},
+		"wrong class":                         {"render", "cpuUtilization", "--class", "NodeCluster", "--cluster", "c"},
+		"missing cluster":                     {"render", "numCpu"},
+		"disabled measure":                    {"render", "legacyCapacityPods", "--cluster", "c"},
+		"bad output format":                   {"demo", "-o", "yaml"},
+		"eval without url":                    {"eval", "--tier0", "--cluster", "c"},
+		"eval without measures":               {"eval", "--cluster", "c", "--thanos-url", "http://127.0.0.1:1"},
+		"eval ca and insecure":                {"eval", "--tier0", "--cluster", "c", "--thanos-url", "http://x", "--ca-file", "f", "--insecure-skip-verify"},
+		"eval missing ca file":                {"eval", "--tier0", "--cluster", "c", "--thanos-url", "http://x", "--ca-file", "/does/not/exist"},
+		"eval tier0 and all":                  {"eval", "--tier0", "--all", "--cluster", "c", "--thanos-url", "http://x"},
+		"demo with no nodes":                  {"demo", "--node", ""},
+		"tier0 in a class lacking some names": {"eval", "--tier0", "--class", "PhysicalServer", "--cluster", "c", "--thanos-url", "http://x"},
+		"eval unknown measure":                {"eval", "nope", "--cluster", "c", "--thanos-url", "http://x"},
 	}
 	for name, args := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -135,18 +144,18 @@ func TestCatalog(t *testing.T) {
 		}
 	}
 
-	statuses := map[string]int{}
+	statuses := map[entryStatus]int{}
 	var all []catalogEntry
 	if err := json.Unmarshal([]byte(mustRun(t, "catalog", "-o", "json")), &all); err != nil {
 		t.Fatal(err)
 	}
 	for _, e := range all {
 		statuses[e.Status]++
-		if e.Status == "ok" && e.PromQL == "" {
+		if e.Status == statusOK && e.PromQL == "" {
 			t.Errorf("%s: ok without PromQL", e.Name)
 		}
 	}
-	want := map[string]int{"ok": 250, "disabled": 8, "needs source binding": 41, "unsupported": 9}
+	want := map[entryStatus]int{statusOK: 250, statusDisabled: 8, statusNeedsBinding: 41, statusUnsupported: 9}
 	for k, v := range want {
 		if statuses[k] != v {
 			t.Errorf("%s = %d, want %d", k, statuses[k], v)
@@ -294,5 +303,35 @@ func TestCompletionAndVersion(t *testing.T) {
 	}
 	if out := mustRun(t, "--version"); out != "rosetta version test\n" {
 		t.Errorf("version = %q", out)
+	}
+}
+
+func TestCancelledRunReturnsError(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, args := range [][]string{{"demo"}, {"eval", "numCpu", "--class", "KubernetesNode", "--cluster", "c", "--thanos-url", "http://127.0.0.1:1"}} {
+		if _, err := runCtx(ctx, t, args...); !errors.Is(err, context.Canceled) {
+			t.Errorf("%v: err = %v, want context.Canceled", args, err)
+		}
+	}
+}
+
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("disk full") }
+
+func TestPrintResultWriteErrors(t *testing.T) {
+	cat, err := rosetta.NewDefaultCatalog()
+	if err != nil {
+		t.Fatal(err)
+	}
+	withRecords := rosetta.Result{Records: []project.Record{{ResourceID: "r"}}}
+	withDiags := rosetta.Result{Diagnostics: []rosetta.Diagnostic{{Code: rosetta.CodeQueryWarning}}}
+	for name, res := range map[string]rosetta.Result{"records": withRecords, "summary": {}, "diagnostics": withDiags} {
+		t.Run(name, func(t *testing.T) {
+			if err := printResult(failingWriter{}, "table", cat, res, true); err == nil {
+				t.Fatal("expected write error")
+			}
+		})
 	}
 }
