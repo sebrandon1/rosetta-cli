@@ -33,6 +33,8 @@ type evalFlags struct {
 	interval time.Duration
 	timeout  time.Duration
 	records  bool
+	parallel int
+	stream   bool
 }
 
 func newEvalCommand(opts *options) *cobra.Command {
@@ -63,6 +65,8 @@ for the O2IMS inventory lookup.`,
 	f.DurationVar(&ef.interval, "forward-interval", render.DefaultForwardInterval, "ACM forwarding interval (sets the counter window)")
 	f.DurationVar(&ef.timeout, "timeout", 30*time.Second, "per-query HTTP timeout")
 	f.BoolVar(&ef.records, "records", true, "list records (table output)")
+	f.IntVar(&ef.parallel, "concurrency", 1, "queries to run at once")
+	f.BoolVar(&ef.stream, "stream", false, "print records as NDJSON as each outcome arrives; the summary goes to stderr")
 	_ = c.MarkFlagRequired("cluster")
 	c.MarkFlagsMutuallyExclusive("tier0", "all")
 	return c
@@ -93,7 +97,13 @@ func runEval(cmd *cobra.Command, opts *options, ef *evalFlags) error {
 	}
 	querier := thanos.NewClient(ef.url, confkit.EnvString(envToken, ""), httpx.Options{Timeout: ef.timeout, TLSConfig: tlsCfg})
 	ropts := render.Options{ForwardInterval: ef.interval, SourceBindings: render.LegacyCollectorBindings()}
-	res, err := evaluate(cmd.Context(), cat, querier, ropts, ms, clusters)
+	eng := newEngine(cat, querier, ropts)
+	eng.Concurrency = ef.parallel
+	req := newRequest(ms, clusters)
+	if ef.stream {
+		return streamResult(cmd.Context(), cmd.OutOrStdout(), cmd.ErrOrStderr(), eng, req)
+	}
+	res, err := eng.Evaluate(cmd.Context(), req)
 	if err != nil {
 		return err
 	}

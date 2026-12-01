@@ -25,6 +25,13 @@ export ROSETTA_TOKEN=$(oc whoami -t)
   --thanos-url https://<thanos-query-route> --ca-file hub-ca.pem
 ```
 
+For interval reporting, add `--stream` to print one JSON record per line as each measure's query completes; the outcome summary goes to stderr so stdout stays pipeable. `--concurrency N` runs up to N queries at once (default 1):
+
+```sh
+./rosetta eval --all --cluster spoke-1 --thanos-url http://localhost:9090 \
+  --concurrency 8 --stream > records.ndjson
+```
+
 Resource IDs in the output are built from series labels (`class/cluster/node`). A real deployment would resolve them through the O2IMS inventory instead.
 
 ## Development
