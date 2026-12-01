@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/sebrandon1/rosetta"
@@ -181,7 +182,7 @@ func TestOverrides(t *testing.T) {
 
 // fakeThanos serves spoofed answers for every query over TLS and records the
 // Authorization header it saw.
-func fakeThanos(t *testing.T) (*httptest.Server, *string) {
+func fakeThanos(t *testing.T) (*httptest.Server, func() string) {
 	t.Helper()
 	cat, err := rosetta.NewDefaultCatalog()
 	if err != nil {
@@ -191,9 +192,14 @@ func fakeThanos(t *testing.T) (*httptest.Server, *string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var auth string
+	var (
+		mu   sync.Mutex
+		auth string
+	)
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
 		auth = r.Header.Get("Authorization")
+		mu.Unlock()
 		body, ok := fx[r.URL.Query().Get("query")]
 		if !ok {
 			http.Error(w, `{"status":"error","errorType":"bad_data","error":"unknown query"}`, http.StatusBadRequest)
@@ -202,7 +208,11 @@ func fakeThanos(t *testing.T) (*httptest.Server, *string) {
 		_, _ = w.Write(body)
 	}))
 	t.Cleanup(srv.Close)
-	return srv, &auth
+	return srv, func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		return auth
+	}
 }
 
 func writeCA(t *testing.T, srv *httptest.Server) string {
@@ -216,7 +226,7 @@ func writeCA(t *testing.T, srv *httptest.Server) string {
 }
 
 func TestEvalLive(t *testing.T) {
-	srv, auth := fakeThanos(t)
+	srv, authHeader := fakeThanos(t)
 	t.Setenv(envToken, "s3cret")
 	var res rosetta.Result
 	out := mustRun(t, "eval", "--tier0", "--cluster", "spoke-1", "--thanos-url", srv.URL, "--ca-file", writeCA(t, srv), "-o", "json")
@@ -226,8 +236,8 @@ func TestEvalLive(t *testing.T) {
 	if len(res.Records) == 0 || len(res.Rejections) != 0 {
 		t.Fatalf("records=%d rejections=%+v", len(res.Records), res.Rejections)
 	}
-	if *auth != "Bearer s3cret" {
-		t.Errorf("Authorization = %q", *auth)
+	if got := authHeader(); got != "Bearer s3cret" {
+		t.Errorf("Authorization = %q", got)
 	}
 }
 
@@ -333,5 +343,75 @@ func TestPrintResultWriteErrors(t *testing.T) {
 				t.Fatal("expected write error")
 			}
 		})
+	}
+}
+
+// runBoth is runCtx with both output streams.
+func runBoth(t *testing.T, args ...string) (string, string, error) {
+	t.Helper()
+	root := NewRootCommand("test")
+	var out, errOut bytes.Buffer
+	root.SetOut(&out)
+	root.SetErr(&errOut)
+	root.SetArgs(args)
+	err := root.ExecuteContext(context.Background())
+	return out.String(), errOut.String(), err
+}
+
+func TestEvalStream(t *testing.T) {
+	srv, _ := fakeThanos(t)
+	out, errOut, err := runBoth(t, "eval", "--tier0", "--cluster", "spoke-1",
+		"--thanos-url", srv.URL, "--insecure-skip-verify", "--stream")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var records int
+	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+		if line == "" {
+			continue
+		}
+		var rec project.Record
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("line is not a JSON record: %v: %s", err, line)
+		}
+		if rec.ResourceID == "" || rec.PerformanceMeasurementDefinitionID == "" {
+			t.Errorf("incomplete record: %+v", rec)
+		}
+		records++
+	}
+	if records == 0 {
+		t.Fatal("no records streamed")
+	}
+	if !strings.Contains(errOut, "RECORDS") {
+		t.Errorf("summary missing from stderr:\n%s", errOut)
+	}
+
+	// The streamed record count matches the drained result.
+	var res rosetta.Result
+	if err := json.Unmarshal([]byte(mustRun(t, "eval", "--tier0", "--cluster", "spoke-1",
+		"--thanos-url", srv.URL, "--insecure-skip-verify", "-o", "json")), &res); err != nil {
+		t.Fatal(err)
+	}
+	if records != len(res.Records) {
+		t.Errorf("streamed %d records, drained %d", records, len(res.Records))
+	}
+}
+
+func TestEvalStreamConcurrency(t *testing.T) {
+	srv, _ := fakeThanos(t)
+	out, _, err := runBoth(t, "eval", "--all", "--cluster", "spoke-1", "--concurrency", "4",
+		"--thanos-url", srv.URL, "--insecure-skip-verify", "--stream")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(strings.TrimSpace(out), "\n")+1 < 2 {
+		t.Errorf("expected several streamed records:\n%s", out)
+	}
+}
+
+func TestEvalStreamQueryFailure(t *testing.T) {
+	// No URL: eval must refuse before streaming.
+	if _, err := run(t, "eval", "--tier0", "--cluster", "c", "--stream"); err == nil {
+		t.Fatal("expected an error without a Thanos URL")
 	}
 }

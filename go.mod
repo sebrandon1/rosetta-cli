@@ -3,8 +3,8 @@ module github.com/sebrandon1/rosetta-cli
 go 1.26.0
 
 require (
-	github.com/sebrandon1/go-toolbox v0.1.2
-	github.com/sebrandon1/rosetta v0.1.0
+	github.com/sebrandon1/go-toolbox v0.1.3
+	github.com/sebrandon1/rosetta v0.3.0
 	github.com/spf13/cobra v1.10.2
 )
 

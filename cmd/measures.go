@@ -102,10 +102,19 @@ func lookup(c *catalog.Catalog, name, class string, prefer ...string) (*catalog.
 // evaluate runs the mappings ms over clusters, answering queries with q and
 // resolving resources from series labels.
 func evaluate(ctx context.Context, c *catalog.Catalog, q thanos.Querier, ropts render.Options, ms []*catalog.Mapping, clusters []scope.Cluster) (rosetta.Result, error) {
+	return newEngine(c, q, ropts).Evaluate(ctx, newRequest(ms, clusters))
+}
+
+// newEngine builds an engine that resolves resources from series labels.
+func newEngine(c *catalog.Catalog, q thanos.Querier, ropts render.Options) *rosetta.Engine {
+	return &rosetta.Engine{Catalog: c, Querier: q, Resolver: labelResolver{}, Render: ropts}
+}
+
+// newRequest turns the selected mappings and clusters into one evaluation.
+func newRequest(ms []*catalog.Mapping, clusters []scope.Cluster) rosetta.Request {
 	ids := make([]string, len(ms))
 	for i, m := range ms {
 		ids[i] = m.DefinitionID
 	}
-	eng := &rosetta.Engine{Catalog: c, Querier: q, Resolver: labelResolver{}, Render: ropts}
-	return eng.Evaluate(ctx, rosetta.Request{JobID: "rosetta-cli", DefinitionIDs: ids, Clusters: clusters, At: time.Now()})
+	return rosetta.Request{JobID: "rosetta-cli", DefinitionIDs: ids, Clusters: clusters, At: time.Now()}
 }
