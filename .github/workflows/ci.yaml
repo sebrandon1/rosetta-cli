@@ -13,21 +13,12 @@ concurrency:
 permissions:
   contents: read
 
-env:
-  # rosetta is private; fetch it over SSH with a read-only deploy key.
-  GOPRIVATE: github.com/sebrandon1/rosetta
-
 jobs:
   test:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Allow fetching the private rosetta module
-        env:
-          ROSETTA_DEPLOY_KEY: ${{ secrets.ROSETTA_DEPLOY_KEY }}
-        run: ./hack/private-module-access.sh
 
       - name: Setup Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
@@ -51,11 +42,6 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Allow fetching the private rosetta module
-        env:
-          ROSETTA_DEPLOY_KEY: ${{ secrets.ROSETTA_DEPLOY_KEY }}
-        run: ./hack/private-module-access.sh
 
       - name: Setup Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0

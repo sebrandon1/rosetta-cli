@@ -35,8 +35,6 @@ make lint
 make demo     # build and run the offline demo
 ```
 
-rosetta is a private module, so the Makefile sets `GOPRIVATE`. CI fetches it with a read-only deploy key: the `ROSETTA_DEPLOY_KEY` secret here, matched by a deploy key on the rosetta repo.
-
 The CLI uses [go-toolbox](https://github.com/sebrandon1/go-toolbox):
 - `cobrautil`: signal-aware execution, version, completion.
 - `cliout`: tables, JSON, format checks.
