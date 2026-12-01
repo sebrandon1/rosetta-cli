@@ -10,6 +10,7 @@ make build
 ./rosetta catalog --search memory # browse the catalog and see which measures can run
 ./rosetta render clusterCpuCapacityCores --cluster spoke-1
 #   sum by (cluster) (cluster:capacity_cpu_cores:sum{cluster="spoke-1"})
+./rosetta demo --compare          # sequential vs concurrent on the same request: wall time, records, unique queries
 ./rosetta overrides               # rosetta's changes to the PR #5313 catalog, with lab evidence
 ```
 

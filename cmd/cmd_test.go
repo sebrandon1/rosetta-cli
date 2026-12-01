@@ -13,12 +13,14 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/sebrandon1/rosetta"
 	"github.com/sebrandon1/rosetta/project"
 	"github.com/sebrandon1/rosetta/render"
 	"github.com/sebrandon1/rosetta/scope"
 	"github.com/sebrandon1/rosetta/spoof"
+	"github.com/sebrandon1/rosetta/thanos"
 )
 
 // run executes the CLI with args and returns stdout and the error.
@@ -413,5 +415,46 @@ func TestEvalStreamQueryFailure(t *testing.T) {
 	// No URL: eval must refuse before streaming.
 	if _, err := run(t, "eval", "--tier0", "--cluster", "c", "--stream"); err == nil {
 		t.Fatal("expected an error without a Thanos URL")
+	}
+}
+
+func TestDemoCompare(t *testing.T) {
+	out := mustRun(t, "demo", "--compare", "--latency", "1ms", "--concurrency", "4")
+	for _, want := range []string{"sequential", "concurrent", "identical output: yes", "speedup:", "QUERIES"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("compare output missing %q:\n%s", want, out)
+		}
+	}
+}
+
+func TestDemoCompareWholeCatalog(t *testing.T) {
+	out := mustRun(t, "demo", "--all", "--compare", "--latency", "0s", "--concurrency", "4")
+	if !strings.Contains(out, "identical output: yes") {
+		t.Errorf("compare output:\n%s", out)
+	}
+	// The catalog always has mappings that render to the same query, so the
+	// unique count is lower than the total.
+	if !strings.Contains(out, " of ") {
+		t.Errorf("missing unique-of-total query count:\n%s", out)
+	}
+}
+
+func TestDemoCompareNeedsConcurrency(t *testing.T) {
+	if _, err := run(t, "demo", "--compare", "--concurrency", "1"); err == nil {
+		t.Fatal("expected an error for --concurrency 1")
+	}
+}
+
+// A cancelled context must not wait out the simulated latency.
+func TestSlowQuerierHonoursCancellation(t *testing.T) {
+	q := slowQuerier{inner: thanos.Fixture{}, delay: time.Hour}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	start := time.Now()
+	if _, err := q.Query(ctx, "up", time.Now()); err == nil {
+		t.Fatal("expected an error")
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Errorf("cancelled query took %s", elapsed)
 	}
 }
