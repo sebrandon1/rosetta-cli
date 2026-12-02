@@ -14,20 +14,6 @@ import (
 	"github.com/sebrandon1/rosetta/thanos"
 )
 
-// tier0 is the Tier-0 golden set from the Performance API proposal (section
-// 9.6) that the catalog maps.
-var tier0 = []string{
-	"cpuUtilization", "numCpu", "load1PerCpu", "memoryUtilization", "memoryAvailableBytes",
-	"memoryTotalBytes", "filesystemUtilization", "filesystemAvailBytes", "networkReceiveThroughput",
-	"networkTransmitThroughput", "networkReceiveDrops", "networkTransmitDrops", "majorPageFaults",
-	"diskIoUtilization", "clusterCpuUtilization", "clusterCpuUsageCores", "clusterCpuCapacityCores",
-	"clusterMemoryUtilization", "clusterMemoryUsageBytes", "clusterMemoryCapacityBytes",
-}
-
-// tier0Classes are the classes the Tier-0 names belong to; the same names
-// also exist as PhysicalServer measures reusing node metrics.
-var tier0Classes = []string{catalog.ClassKubernetesNode, catalog.ClassNodeCluster}
-
 // selection says which measures a command should evaluate.
 type selection struct {
 	names []string
@@ -43,8 +29,8 @@ func (s selection) resolve(c *catalog.Catalog) ([]*catalog.Mapping, error) {
 		return c.Mappings, nil
 	case s.tier0:
 		var out []*catalog.Mapping
-		for _, n := range tier0 {
-			m, err := lookup(c, n, s.class, tier0Classes...)
+		for _, n := range catalog.Tier0Names {
+			m, err := lookup(c, n, s.class, catalog.Tier0Classes...)
 			if err != nil {
 				return nil, err
 			}
@@ -106,6 +92,7 @@ func evaluate(ctx context.Context, c *catalog.Catalog, q thanos.Querier, ropts r
 }
 
 // newEngine builds an engine that resolves resources from series labels.
+// Callers that have an O2IMS inventory replace Engine.Resolver.
 func newEngine(c *catalog.Catalog, q thanos.Querier, ropts render.Options) *rosetta.Engine {
 	return &rosetta.Engine{Catalog: c, Querier: q, Resolver: labelResolver{}, Render: ropts}
 }

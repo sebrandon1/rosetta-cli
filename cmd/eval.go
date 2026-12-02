@@ -1,40 +1,35 @@
 package cmd
 
 import (
-	"crypto/tls"
-	"crypto/x509"
-	"errors"
 	"fmt"
-	"os"
-	"time"
+	"io"
 
+	"github.com/sebrandon1/go-toolbox/cliout"
 	"github.com/sebrandon1/go-toolbox/confkit"
 	"github.com/sebrandon1/go-toolbox/httpx"
 	"github.com/sebrandon1/rosetta"
-	"github.com/sebrandon1/rosetta/render"
+	"github.com/sebrandon1/rosetta/inventory"
 	"github.com/sebrandon1/rosetta/scope"
-	"github.com/sebrandon1/rosetta/thanos"
 	"github.com/spf13/cobra"
 )
 
-// Environment variables read by eval.
+// Environment variables for the O2IMS inventory.
 const (
-	envThanosURL = "ROSETTA_THANOS_URL"
-	envToken     = "ROSETTA_TOKEN"
+	envO2IMSURL          = "ROSETTA_O2IMS_URL"
+	envO2IMSInventoryURL = "ROSETTA_O2IMS_INVENTORY_URL"
+	envO2IMSToken        = "ROSETTA_O2IMS_TOKEN"
 )
 
 type evalFlags struct {
-	sel      selection
-	clusters []string
-	nodes    []string
-	url      string
-	caFile   string
-	insecure bool
-	interval time.Duration
-	timeout  time.Duration
-	records  bool
-	parallel int
-	stream   bool
+	thanosFlags
+	sel          selection
+	clusters     []string
+	nodes        []string
+	o2imsURL     string
+	inventoryURL string
+	records      bool
+	parallel     int
+	stream       bool
 }
 
 func newEvalCommand(opts *options) *cobra.Command {
@@ -46,24 +41,26 @@ func newEvalCommand(opts *options) *cobra.Command {
 prints the resulting O-RAN records. It only issues instant queries.
 
 The bearer token comes from $` + envToken + `; the URL from --thanos-url or $` + envThanosURL + `.
-Resource IDs are derived from series labels (class/cluster/node), standing in
-for the O2IMS inventory lookup.`,
+
+With --o2ims-url, resource IDs come from the hub's O2IMS cluster and inventory
+APIs (token from $` + envO2IMSToken + `): series that name no inventory object are
+reported as UNRESOLVED_IDENTITY, and the summary shows the ACM clusterID
+cross-check. Without it, resource IDs are derived from series labels
+(class/cluster/node), which suits offline use.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ef.sel.names = args
 			return runEval(cmd, opts, ef)
 		},
 	}
 	f := c.Flags()
+	ef.register(f)
 	f.BoolVar(&ef.sel.tier0, "tier0", false, "evaluate the Tier-0 measures")
 	f.BoolVar(&ef.sel.all, "all", false, "evaluate every measure in the catalog")
 	f.StringVar(&ef.sel.class, "class", "", "measure class, when a name exists in several")
 	f.StringSliceVar(&ef.clusters, "cluster", nil, "managed cluster name (repeatable, required)")
 	f.StringSliceVar(&ef.nodes, "node", nil, "narrow node-level measures to these nodes")
-	f.StringVar(&ef.url, "thanos-url", confkit.EnvString(envThanosURL, ""), "Thanos query URL")
-	f.StringVar(&ef.caFile, "ca-file", "", "PEM CA bundle for the Thanos endpoint")
-	f.BoolVar(&ef.insecure, "insecure-skip-verify", false, "skip TLS verification (lab use only)")
-	f.DurationVar(&ef.interval, "forward-interval", render.DefaultForwardInterval, "ACM forwarding interval (sets the counter window)")
-	f.DurationVar(&ef.timeout, "timeout", 30*time.Second, "per-query HTTP timeout")
+	f.StringVar(&ef.o2imsURL, "o2ims-url", confkit.EnvString(envO2IMSURL, ""), "O2IMS API root; resolves resource IDs through the inventory")
+	f.StringVar(&ef.inventoryURL, "o2ims-inventory-url", confkit.EnvString(envO2IMSInventoryURL, ""), "O2IMS inventory API root, when served apart from --o2ims-url")
 	f.BoolVar(&ef.records, "records", true, "list records (table output)")
 	f.IntVar(&ef.parallel, "concurrency", 1, "queries to run at once")
 	f.BoolVar(&ef.stream, "stream", false, "print records as NDJSON as each outcome arrives; the summary goes to stderr")
@@ -73,11 +70,12 @@ for the O2IMS inventory lookup.`,
 }
 
 func runEval(cmd *cobra.Command, opts *options, ef *evalFlags) error {
-	if ef.url == "" {
-		return fmt.Errorf("set --thanos-url or $%s", envThanosURL)
+	if ef.inventoryURL != "" && ef.o2imsURL == "" {
+		return fmt.Errorf("--o2ims-inventory-url needs --o2ims-url")
 	}
-	if ef.insecure && ef.caFile != "" {
-		return errors.New("--ca-file and --insecure-skip-verify are mutually exclusive")
+	httpOpts, querier, err := ef.connect()
+	if err != nil {
+		return err
 	}
 	cat, err := rosetta.NewDefaultCatalog()
 	if err != nil {
@@ -87,43 +85,57 @@ func runEval(cmd *cobra.Command, opts *options, ef *evalFlags) error {
 	if err != nil {
 		return err
 	}
-	tlsCfg, err := tlsConfig(ef.caFile, ef.insecure)
-	if err != nil {
-		return err
-	}
-	clusters := make([]scope.Cluster, len(ef.clusters))
-	for i, name := range ef.clusters {
-		clusters[i] = scope.Cluster{Name: name, Nodes: ef.nodes}
-	}
-	querier := thanos.NewClient(ef.url, confkit.EnvString(envToken, ""), httpx.Options{Timeout: ef.timeout, TLSConfig: tlsCfg})
-	ropts := render.Options{ForwardInterval: ef.interval, SourceBindings: render.LegacyCollectorBindings()}
-	eng := newEngine(cat, querier, ropts)
+	eng := newEngine(cat, querier, ef.renderOptions())
 	eng.Concurrency = ef.parallel
-	req := newRequest(ms, clusters)
+	var resolver *inventory.Resolver
+	if ef.o2imsURL != "" {
+		resolver = newInventoryResolver(ef.o2imsURL, ef.inventoryURL, httpOpts)
+		eng.Resolver = resolver
+	}
+	req := newRequest(ms, clusterScope(ef.clusters, ef.nodes))
 	if ef.stream {
-		return streamResult(cmd.Context(), cmd.OutOrStdout(), cmd.ErrOrStderr(), eng, req)
+		if err := streamResult(cmd.Context(), cmd.OutOrStdout(), cmd.ErrOrStderr(), eng, req); err != nil {
+			return err
+		}
+		return printResolverStats(cmd.ErrOrStderr(), resolver)
 	}
 	res, err := eng.Evaluate(cmd.Context(), req)
 	if err != nil {
 		return err
 	}
-	return printResult(cmd.OutOrStdout(), opts.output, cat, res, ef.records)
+	if err := printResult(cmd.OutOrStdout(), opts.output, cat, res, ef.records); err != nil {
+		return err
+	}
+	if opts.output == cliout.FormatJSON {
+		return nil
+	}
+	return printResolverStats(cmd.OutOrStdout(), resolver)
 }
 
-func tlsConfig(caFile string, insecure bool) (*tls.Config, error) {
-	switch {
-	case insecure:
-		return &tls.Config{InsecureSkipVerify: true}, nil //nolint:gosec // explicit opt-in for labs
-	case caFile == "":
-		return nil, nil
+// newInventoryResolver builds a Resolver over the O2IMS APIs, with the same
+// TLS settings and timeout as the Thanos client.
+func newInventoryResolver(baseURL, inventoryURL string, opts httpx.Options) *inventory.Resolver { //nolint:gocritic // copied once per run
+	client := inventory.NewClient(baseURL, confkit.EnvString(envO2IMSToken, ""), opts)
+	client.InventoryBaseURL = inventoryURL
+	return &inventory.Resolver{Lister: client}
+}
+
+// printResolverStats reports the clusterID cross-check of an inventory
+// resolver. It prints nothing without one.
+func printResolverStats(w io.Writer, r *inventory.Resolver) error {
+	if r == nil {
+		return nil
 	}
-	pem, err := os.ReadFile(caFile)
-	if err != nil {
-		return nil, fmt.Errorf("read CA file: %w", err)
+	s := r.Stats()
+	_, err := fmt.Fprintf(w, "\nclusterID cross-check: %d checked, %d mismatched\n", s.ClusterIDChecked, s.ClusterIDMismatched)
+	return err
+}
+
+// clusterScope builds the request scope: each named cluster, narrowed to nodes.
+func clusterScope(names, nodes []string) []scope.Cluster {
+	out := make([]scope.Cluster, len(names))
+	for i, name := range names {
+		out[i] = scope.Cluster{Name: name, Nodes: nodes}
 	}
-	pool := x509.NewCertPool()
-	if !pool.AppendCertsFromPEM(pem) {
-		return nil, fmt.Errorf("no certificates found in %s", caFile)
-	}
-	return &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}, nil
+	return out
 }

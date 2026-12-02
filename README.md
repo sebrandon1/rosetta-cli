@@ -1,6 +1,6 @@
 # rosetta-cli
 
-A command line for [rosetta](https://github.com/sebrandon1/rosetta), the library that translates O-RAN O2IMS performance measures into PromQL against ACM Observability's Thanos, then turns the results back into O-RAN records. It's mainly for demos: everything except `eval` runs offline.
+A command line for [rosetta](https://github.com/sebrandon1/rosetta), the library that translates O-RAN O2IMS performance measures into PromQL against ACM Observability's Thanos, then turns the results back into O-RAN records. It's mainly for demos: everything except `eval` and `presence` runs offline.
 
 ```sh
 make build
@@ -33,7 +33,35 @@ For interval reporting, add `--stream` to print one JSON record per line as each
   --concurrency 8 --stream > records.ndjson
 ```
 
-Resource IDs in the output are built from series labels (`class/cluster/node`). A real deployment would resolve them through the O2IMS inventory instead.
+By default, resource IDs in the output are built from series labels (`class/cluster/node`). With `--o2ims-url`, they come from the hub's O2IMS cluster and inventory APIs, the same as a real deployment:
+- A NodeCluster is matched by cluster name.
+- A node is the ClusterResource named by the series' `instance` or `node` label.
+- A series with no inventory match is reported as an `UNRESOLVED_IDENTITY` diagnostic.
+- The summary ends with the ACM `clusterID` cross-check against `nodeClusterId`.
+
+```sh
+export ROSETTA_O2IMS_TOKEN=$(oc -n oran-o2ims create token test-client --duration=1h)
+./rosetta eval --tier0 --cluster spoke-1 --thanos-url http://localhost:9090 \
+  --o2ims-url https://localhost:8443 --o2ims-inventory-url https://localhost:8444 --insecure-skip-verify
+```
+
+`--o2ims-inventory-url` is only needed when the inventory server is reached apart from the cluster server, for example through a second port-forward. The URLs can also come from `$ROSETTA_O2IMS_URL` and `$ROSETTA_O2IMS_INVENTORY_URL`. `--ca-file` and `--insecure-skip-verify` apply to both Thanos and O2IMS.
+
+## Presence check
+
+`presence` asks Thanos which catalog measures have source metrics on the given clusters. It lists the measures that are `ABSENT`, `NOT_RUNNABLE` or `QUERY_FAILED`, names the missing source metrics, and counts each status. Add `--all` to list every measure.
+
+```sh
+./rosetta presence --cluster spoke-1 --cluster local-cluster --thanos-url http://localhost:9090
+```
+
+The lookback defaults to three forwarding intervals. Set it with `--lookback 30m`.
+
+## Thanos query options
+
+`eval` and `presence` ask Thanos for raw data and fail a query rather than accept a partial answer. Two flags change that:
+- `--max-source-resolution auto` (or a duration such as `5m`) allows downsampled data.
+- `--partial-response` accepts partial answers. These show up as `QUERY_WARNING` diagnostics.
 
 ## Development
 

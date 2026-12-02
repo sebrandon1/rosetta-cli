@@ -4,7 +4,7 @@ go 1.27.4
 
 require (
 	github.com/sebrandon1/go-toolbox v0.1.3
-	github.com/sebrandon1/rosetta v0.3.0
+	github.com/sebrandon1/rosetta v0.4.0
 	github.com/spf13/cobra v1.10.2
 )
 
