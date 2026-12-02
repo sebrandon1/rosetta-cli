@@ -9,7 +9,8 @@ import (
 
 // labelResolver stands in for the O2IMS inventory: it accepts every series
 // and derives the resource ID from its identity labels (class/cluster/node).
-// A real deployment resolves these through the inventory service.
+// It is the default for offline use; eval --o2ims-url uses the real
+// inventory resolver (rosetta/inventory) instead.
 type labelResolver struct{}
 
 func (labelResolver) Resolve(_ context.Context, class string, id map[string]string) (project.Resource, bool, error) {

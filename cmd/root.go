@@ -30,7 +30,8 @@ Get started:
   rosetta demo --all                            the whole catalog on spoofed data
   rosetta catalog --class NodeCluster           browse the mapping catalog
   rosetta render clusterCpuCapacityCores --cluster spoke-1
-  rosetta eval --tier0 --cluster spoke-1 --thanos-url https://...   run against a live hub`,
+  rosetta eval --tier0 --cluster spoke-1 --thanos-url https://...   run against a live hub
+  rosetta presence --cluster spoke-1 --thanos-url https://...       which measures have source metrics`,
 		SilenceUsage: true,
 		PersistentPreRunE: func(*cobra.Command, []string) error {
 			if err := cliout.ValidateFormat(opts.output, cliout.FormatTable, cliout.FormatJSON); err != nil {
@@ -47,6 +48,7 @@ Get started:
 		newCatalogCommand(opts),
 		newRenderCommand(),
 		newEvalCommand(opts),
+		newPresenceCommand(opts),
 		newOverridesCommand(opts),
 		cobrautil.NewCompletionCommand(root, "rosetta"),
 	)
