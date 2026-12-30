@@ -18,13 +18,22 @@ Every command takes `-o json`.
 
 ## Live evaluation
 
-`eval` sends read-only instant queries to a live Thanos query endpoint:
+`eval` sends read-only instant queries to a live Thanos query endpoint by default:
 
 ```sh
 export ROSETTA_TOKEN=$(oc whoami -t)
 ./rosetta eval --tier0 --cluster spoke-1 \
   --thanos-url https://<thanos-query-route> --ca-file hub-ca.pem
 ```
+
+To query a time range instead, give all three flags together. Use RFC3339 timestamps for `--start` and `--end` and a positive Go duration for `--step`. The grid starts at `--start` and includes `--end` if it falls on a step. Use millisecond precision or coarser; the CLI limits the grid to 11,000 points per series.
+
+```sh
+./rosetta eval clusterCpuCapacityCores --cluster spoke-1 --thanos-url http://localhost:9090 \
+  --start 2026-01-01T10:00:00Z --end 2026-01-01T11:00:00Z --step 5m
+```
+
+The summary includes the requested range and step. JSON output keeps its existing shape.
 
 For interval reporting, add `--stream` to print one JSON record per line as each measure's query completes; the outcome summary goes to stderr so stdout stays pipeable. `--concurrency N` runs up to N queries at once (default 1):
 

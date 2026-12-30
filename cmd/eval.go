@@ -3,6 +3,7 @@ package cmd
 import (
 	"fmt"
 	"io"
+	"time"
 
 	"github.com/sebrandon1/go-toolbox/cliout"
 	"github.com/sebrandon1/go-toolbox/confkit"
@@ -30,6 +31,9 @@ type evalFlags struct {
 	records      bool
 	parallel     int
 	stream       bool
+	start        string
+	end          string
+	step         time.Duration
 }
 
 func newEvalCommand(opts *options) *cobra.Command {
@@ -38,7 +42,8 @@ func newEvalCommand(opts *options) *cobra.Command {
 		Use:   "eval [MEASURE...]",
 		Short: "Evaluate measures against a live ACM Thanos (read-only)",
 		Long: `eval runs measures against a live ACM Observability Thanos query endpoint and
-prints the resulting O-RAN records. It only issues instant queries.
+prints the resulting O-RAN records. Queries are instant by default. Supply
+--start and --end (RFC3339) with --step (a duration) for a range query.
 
 The bearer token comes from $` + envToken + `; the URL from --thanos-url or $` + envThanosURL + `.
 
@@ -64,14 +69,61 @@ cross-check. Without it, resource IDs are derived from series labels
 	f.BoolVar(&ef.records, "records", true, "list records (table output)")
 	f.IntVar(&ef.parallel, "concurrency", 1, "queries to run at once")
 	f.BoolVar(&ef.stream, "stream", false, "print records as NDJSON as each outcome arrives; the summary goes to stderr")
+	f.StringVar(&ef.start, "start", "", "range start (RFC3339)")
+	f.StringVar(&ef.end, "end", "", "range end (RFC3339, inclusive)")
+	f.DurationVar(&ef.step, "step", 0, "positive range step (e.g. 5m)")
+	c.MarkFlagsRequiredTogether("start", "end", "step")
 	_ = c.MarkFlagRequired("cluster")
 	c.MarkFlagsMutuallyExclusive("tier0", "all")
 	return c
 }
 
+// The Thanos client serializes timestamps and steps to milliseconds. The
+// engine materializes every point before querying, so bound the grid too.
+func (ef *evalFlags) evalRange() (*rosetta.Range, error) {
+	start, err := time.Parse(time.RFC3339, ef.start)
+	if err != nil {
+		return nil, fmt.Errorf("--start must be RFC3339: %w", err)
+	}
+	end, err := time.Parse(time.RFC3339, ef.end)
+	if err != nil {
+		return nil, fmt.Errorf("--end must be RFC3339: %w", err)
+	}
+	if end.Before(start) {
+		return nil, fmt.Errorf("--end must not be before --start")
+	}
+	if ef.step <= 0 {
+		return nil, fmt.Errorf("--step must be positive")
+	}
+	if ef.step%time.Millisecond != 0 || start.Nanosecond()%1e6 != 0 || end.Nanosecond()%1e6 != 0 {
+		return nil, fmt.Errorf("--start, --end and --step must have millisecond precision or coarser")
+	}
+	const maxPoints = 11000
+	if (end.UnixMilli()-start.UnixMilli())/ef.step.Milliseconds() >= maxPoints {
+		return nil, fmt.Errorf("range exceeds %d points; increase --step", maxPoints)
+	}
+	return &rosetta.Range{Start: start, End: end, Step: ef.step}, nil
+}
+
+func printRange(w io.Writer, r *rosetta.Range) error {
+	if r == nil {
+		return nil
+	}
+	_, err := fmt.Fprintf(w, "Range: %s to %s (step %s)\n", r.Start.Format(time.RFC3339Nano), r.End.Format(time.RFC3339Nano), r.Step)
+	return err
+}
+
 func runEval(cmd *cobra.Command, opts *options, ef *evalFlags) error {
 	if ef.inventoryURL != "" && ef.o2imsURL == "" {
 		return fmt.Errorf("--o2ims-inventory-url needs --o2ims-url")
+	}
+	var interval *rosetta.Range
+	if cmd.Flags().Changed("start") {
+		var err error
+		interval, err = ef.evalRange()
+		if err != nil {
+			return err
+		}
 	}
 	httpOpts, querier, err := ef.connect()
 	if err != nil {
@@ -93,8 +145,12 @@ func runEval(cmd *cobra.Command, opts *options, ef *evalFlags) error {
 		eng.Resolver = resolver
 	}
 	req := newRequest(ms, clusterScope(ef.clusters, ef.nodes))
+	req.Range = interval
 	if ef.stream {
 		if err := streamResult(cmd.Context(), cmd.OutOrStdout(), cmd.ErrOrStderr(), eng, req); err != nil {
+			return err
+		}
+		if err := printRange(cmd.ErrOrStderr(), interval); err != nil {
 			return err
 		}
 		return printResolverStats(cmd.ErrOrStderr(), resolver)
@@ -108,6 +164,9 @@ func runEval(cmd *cobra.Command, opts *options, ef *evalFlags) error {
 	}
 	if opts.output == cliout.FormatJSON {
 		return nil
+	}
+	if err := printRange(cmd.OutOrStdout(), interval); err != nil {
+		return err
 	}
 	return printResolverStats(cmd.OutOrStdout(), resolver)
 }
